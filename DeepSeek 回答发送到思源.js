@@ -4,9 +4,9 @@
 // @name:en                    DeepSeek Answer to SiYuan
 // @namespace                  https://www.runningcheese.com/userscripts
 // @author                     RunningCheese
-// @version                    1.2.0
-// @description                在 DeepSeek 对话页每条回答下方添加「思源」按钮，一键把回答转为 Markdown 发送到思源笔记；支持多选多条回答批量发送，同一对话再次发送会追加到同一文档；右键按钮可设置笔记本与 API token
-// @description:zh-CN          在 DeepSeek 对话页每条回答下方添加「思源」按钮，一键把回答转为 Markdown 发送到思源笔记；支持多选多条回答批量发送，同一对话再次发送会追加到同一文档；右键按钮可设置笔记本与 API token
+// @version                    1.2.2
+// @description                在 DeepSeek 对话页每条回答下方添加「思源」按钮，一键把回答转为 Markdown 发送到思源笔记；支持多选多条回答批量发送（可一键全选当前对话的全部回答，包括虚拟列表未加载的历史回答），同一对话再次发送会追加到同一文档；右键按钮可设置笔记本与 API token
+// @description:zh-CN          在 DeepSeek 对话页每条回答下方添加「思源」按钮，一键把回答转为 Markdown 发送到思源笔记；支持多选多条回答批量发送（可一键全选当前对话的全部回答，包括虚拟列表未加载的历史回答），同一对话再次发送会追加到同一文档；右键按钮可设置笔记本与 API token
 // @description:en             Add a SiYuan button under each DeepSeek answer; supports multi-select batch sending and appending repeated sends in the same chat to the same document
 // @match                      https://chat.deepseek.com/*
 // @icon                       https://fe-static.deepseek.com/chat/favicon.svg
@@ -510,7 +510,8 @@
             #${TOOLBAR_ID} .ds-sy-multi-count{color:#555;font-size:12px;}
             #${TOOLBAR_ID} .ds-sy-multi-send{padding:6px 12px;border:none;border-radius:999px;background:${ACCENT};color:#fff;font-size:12px;font-weight:600;line-height:1;cursor:pointer;}
             #${TOOLBAR_ID} .ds-sy-multi-send:disabled{opacity:.55;cursor:default;}
-            #${TOOLBAR_ID} .ds-sy-multi-clear,#${TOOLBAR_ID} .ds-sy-multi-exit{padding:6px 10px;border:none;border-radius:999px;background:#f2f3f5;color:#555;font-size:12px;line-height:1;cursor:pointer;}
+            #${TOOLBAR_ID} .ds-sy-multi-selectall,#${TOOLBAR_ID} .ds-sy-multi-clear,#${TOOLBAR_ID} .ds-sy-multi-exit{padding:6px 10px;border:none;border-radius:999px;background:#f2f3f5;color:#555;font-size:12px;line-height:1;cursor:pointer;}
+            #${TOOLBAR_ID} .ds-sy-multi-selectall:hover,#${TOOLBAR_ID} .ds-sy-multi-clear:hover,#${TOOLBAR_ID} .ds-sy-multi-exit:hover{background:#e8eaee;color:#333;}
             #${TOOLBAR_ID} button:hover{filter:brightness(.97);}
         `;
         document.head.appendChild(style);
@@ -608,6 +609,11 @@
     let multiMode = false;
     let selSeq = 0;
     let lastChatKey = '';
+    let fullSelectCount = 0;      // 一次“全选全部回答”完成后选中的条数
+    let fullSelectRunning = false;
+    let fullSelectRunId = 0;      // 用于取消正在进行的滚动收集
+    let fullSelectProgress = 0;
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
     function hashText(str) {
         let h = 5381;
@@ -644,8 +650,10 @@
     }
 
     function toggleSelect(btn) {
+        if (fullSelectRunning) return;
         const key = btn.dataset.key;
         if (!key) return;
+        fullSelectCount = 0;
         if (selected.has(key)) {
             selected.delete(key);
         } else {
@@ -664,9 +672,151 @@
         document.querySelectorAll('.' + SEL_BTN_CLASS).forEach(syncSelBtn);
     }
 
+    function getMountedSelBtns() {
+        return [...document.querySelectorAll('.' + SEL_BTN_CLASS)].filter(btn => btn.isConnected && btn.dataset.key);
+    }
+
+    // DeepSeek 用虚拟列表渲染长对话，未滚到的历史回答不在 DOM 里。
+    // 全选时先滚到顶部，再逐步向下滚动把整段对话的回答都收集起来，最后恢复原来的滚动位置。
+    function findChatScroller() {
+        const list = [...document.querySelectorAll('.ds-virtual-list.ds-scroll-area')];
+        return list.find(el => el.scrollHeight > el.clientHeight + 10) || list[0] || null;
+    }
+
+    async function toggleSelectAll() {
+        if (fullSelectRunning) return;
+        // 已经全选过：再点一次取消全部勾选
+        if (fullSelectCount > 0 && selected.size >= fullSelectCount) {
+            selected.clear();
+            selSeq = 0;
+            fullSelectCount = 0;
+            showToast('已取消全选', 1400);
+            syncAllSelBtns();
+            updateMultiUI();
+            return;
+        }
+
+        const sc = findChatScroller();
+        if (!sc) {
+            // 找不到虚拟滚动容器时退回到当前已挂载的回答
+            const btns = getMountedSelBtns();
+            if (!btns.length) { showToast('ⓘ 未找到可选择的回答', 2000); return; }
+            if (selected.size === 0) selSeq = 0;
+            for (const btn of btns) {
+                const key = btn.dataset.key;
+                if (!key || selected.has(key)) continue;
+                const content = findContentForButton(btn);
+                if (!content) continue;
+                const built = buildSiyuanMarkdown(content);
+                if (built.empty) continue;
+                selected.set(key, { key, text: built.text, title: built.title, order: ++selSeq });
+            }
+            fullSelectCount = selected.size;
+            showToast('已全选 ' + selected.size + ' 条回答', 1600);
+            syncAllSelBtns();
+            updateMultiUI();
+            return;
+        }
+
+        const runId = ++fullSelectRunId;
+        fullSelectRunning = true;
+        fullSelectProgress = 0;
+        fullSelectCount = 0;
+        updateMultiUI();
+        showToast('正在加载当前对话的全部回答，请稍候…', 1800);
+
+        const origTop = sc.scrollTop;
+        const prevBehavior = sc.style.scrollBehavior;
+        const found = new Map(); // key -> { key, text, title }，按从上到下的顺序收集
+        const collect = () => {
+            let added = 0;
+            document.querySelectorAll('.ds-assistant-message-main-content').forEach(content => {
+                // 跳过嵌套在其他回答内容里的节点，避免重复
+                if (content.parentElement && content.parentElement.closest('.ds-assistant-message-main-content')) return;
+                const key = answerKey(content);
+                if (found.has(key)) return;
+                const built = buildSiyuanMarkdown(content);
+                if (built.empty) return;
+                found.set(key, { key, text: built.text, title: built.title });
+                added++;
+            });
+            if (added) fullSelectProgress = found.size;
+            return added;
+        };
+
+        try {
+            sc.style.scrollBehavior = 'auto';
+            sc.scrollTop = 0;
+            await sleep(450);
+            if (runId !== fullSelectRunId) return;
+            collect();
+            fullSelectProgress = found.size;
+            updateMultiUI();
+
+            let steps = 0;
+            const MAX_STEPS = 200;
+            while (steps < MAX_STEPS) {
+                if (runId !== fullSelectRunId) return;
+                const prev = sc.scrollTop;
+                const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
+                const next = Math.min(maxTop, prev + Math.max(260, sc.clientHeight * 0.85));
+                if (next > prev + 1) {
+                    sc.scrollTop = next;
+                    await sleep(280);
+                    if (runId !== fullSelectRunId) return;
+                    collect();
+                    fullSelectProgress = found.size;
+                    updateMultiUI();
+                } else {
+                    // 已经在底部
+                    await sleep(300);
+                    if (runId !== fullSelectRunId) return;
+                }
+                steps++;
+                const atBottom = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4;
+                if (atBottom) {
+                    const before = found.size;
+                    await sleep(550);
+                    if (runId !== fullSelectRunId) return;
+                    collect();
+                    fullSelectProgress = found.size;
+                    updateMultiUI();
+                    // 底部稳定且没有新回答出现，说明整个对话已经加载完
+                    if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4 && found.size === before) break;
+                }
+            }
+            collect();
+            if (!found.size) { showToast('ⓘ 未找到可选择的回答', 2000); return; }
+
+            selected.clear();
+            selSeq = 0;
+            for (const item of found.values()) selected.set(item.key, Object.assign({}, item, { order: ++selSeq }));
+            fullSelectCount = selected.size;
+            showToast('已全选 ' + selected.size + ' 条回答', 1800);
+        } finally {
+            if (sc.isConnected) {
+                try {
+                    sc.style.scrollBehavior = 'auto';
+                    sc.scrollTop = Math.min(origTop, Math.max(0, sc.scrollHeight - sc.clientHeight));
+                } catch (e) {}
+                if (prevBehavior) sc.style.scrollBehavior = prevBehavior;
+                else sc.style.removeProperty('scroll-behavior');
+            }
+            fullSelectRunning = false;
+            fullSelectProgress = 0;
+            await sleep(260);
+            scan();
+            syncAllSelBtns();
+            updateMultiUI();
+        }
+    }
+
     function setMultiMode(on) {
         multiMode = !!on;
-        if (!multiMode) { selected.clear(); selSeq = 0; }
+        if (!multiMode) {
+            fullSelectRunId++;
+            selected.clear(); selSeq = 0; fullSelectCount = 0;
+        }
         if (document.body) document.body.classList.toggle('ds-sy-multi-on', multiMode);
         updateMultiUI();
         scan();
@@ -681,14 +831,17 @@
             <button type="button" class="ds-sy-multi-toggle" title="多选多条回答一起发送到思源">多选</button>
             <div class="ds-sy-multi-panel">
                 <span class="ds-sy-multi-count">已选 0 条</span>
+                <button type="button" class="ds-sy-multi-selectall" title="一键全选当前对话的全部回答">全选</button>
                 <button type="button" class="ds-sy-multi-send">发送到思源</button>
                 <button type="button" class="ds-sy-multi-clear">清空</button>
                 <button type="button" class="ds-sy-multi-exit">退出</button>
             </div>`;
         bar.addEventListener('click', (e) => e.stopPropagation());
         bar.querySelector('.ds-sy-multi-toggle').onclick = () => setMultiMode(true);
+        bar.querySelector('.ds-sy-multi-selectall').onclick = () => toggleSelectAll();
         bar.querySelector('.ds-sy-multi-clear').onclick = () => {
-            selected.clear(); selSeq = 0; syncAllSelBtns(); updateMultiUI();
+            if (fullSelectRunning) fullSelectRunId++;
+            selected.clear(); selSeq = 0; fullSelectCount = 0; syncAllSelBtns(); updateMultiUI();
         };
         bar.querySelector('.ds-sy-multi-exit').onclick = () => setMultiMode(false);
         bar.querySelector('.ds-sy-multi-send').onclick = () => sendSelectedToSiyuan();
@@ -701,9 +854,29 @@
         if (!bar) return;
         bar.classList.toggle('is-active', multiMode);
         const cnt = bar.querySelector('.ds-sy-multi-count');
-        if (cnt) cnt.textContent = '已选 ' + selected.size + ' 条';
         const send = bar.querySelector('.ds-sy-multi-send');
+        const allBtn = bar.querySelector('.ds-sy-multi-selectall');
+        const clearBtn = bar.querySelector('.ds-sy-multi-clear');
+        if (fullSelectRunning) {
+            if (cnt) cnt.textContent = '正在全选… 已找到 ' + fullSelectProgress + ' 条';
+            if (send) send.disabled = true;
+            if (allBtn) {
+                allBtn.disabled = true;
+                allBtn.textContent = '收集中…';
+                allBtn.title = '正在滚动加载当前对话的全部回答';
+            }
+            if (clearBtn) clearBtn.disabled = true;
+            return;
+        }
+        if (cnt) cnt.textContent = '已选 ' + selected.size + ' 条';
         if (send) send.disabled = selected.size === 0 || send.dataset.busy === '1';
+        if (allBtn) {
+            allBtn.disabled = false;
+            const allOn = fullSelectCount > 0 && selected.size >= fullSelectCount;
+            allBtn.textContent = allOn ? '取消全选' : '全选';
+            allBtn.title = allOn ? '取消当前所有勾选' : '一键全选当前对话的全部回答（会自动加载未显示的历史回答）';
+        }
+        if (clearBtn) clearBtn.disabled = false;
     }
 
     // 切换到别的 DeepSeek 对话时清空当前勾选，避免把上个对话的回答发到新对话
@@ -712,12 +885,14 @@
         if (!lastChatKey) { lastChatKey = key; return; }
         if (key === lastChatKey) return;
         lastChatKey = key;
-        selected.clear(); selSeq = 0; multiMode = false;
+        fullSelectRunId++;
+        selected.clear(); selSeq = 0; multiMode = false; fullSelectCount = 0;
         if (document.body) document.body.classList.remove('ds-sy-multi-on');
         updateMultiUI();
     }
 
     async function sendSelectedToSiyuan() {
+        if (fullSelectRunning) return;
         const bar = document.getElementById(TOOLBAR_ID);
         const sendBtn = bar && bar.querySelector('.ds-sy-multi-send');
         if (!selected.size) { showToast('ⓘ 请先勾选要发送的回答', 2000); return; }
@@ -739,7 +914,7 @@
         try {
             const res = await sendToSiyuan(built, cfg);
             const n = items.length;
-            selected.clear(); selSeq = 0; multiMode = false;
+            selected.clear(); selSeq = 0; multiMode = false; fullSelectCount = 0;
             if (document.body) document.body.classList.remove('ds-sy-multi-on');
             syncAllSelBtns();
             showToast((res.appended ? '已追加到思源：' : '已保存到思源：') + res.path + '（共 ' + n + ' 条）', 2600);
